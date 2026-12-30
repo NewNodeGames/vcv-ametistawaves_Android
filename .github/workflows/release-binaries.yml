@@ -1,0 +1,177 @@
+name: Build Android (RackDroid)
+
+# Generic workflow for any Rack plugin that uses the standard Rack SDK
+# Makefile build (make dist). Nothing here names the plugin: the slug and
+# version are read from plugin.json, which RackDroid also reads.
+#
+# The repo needs two things:
+#   - android/thumbs/<module slug>.webp  (one per module, or the browser tile
+#     is empty; a warning instead of an error lets a partial set through)
+#   - optionally android-port.zip at the repo root, uploaded before running:
+#     it is unpacked, committed and removed (the mobile-friendly way to push
+#     port files: thumbs, build fixes, README note).
+#
+# Run it from Actions -> Run workflow. Leave "release_tag" empty to only
+# build and get an artifact, or set it to an existing tag (or a new tag name,
+# which is created) to attach the .rdmod to a GitHub release.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release to attach the package to, created if missing (empty = build only)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  # RackDroid release whose engine the plugin is linked against.
+  RACKDROID_REPO: nowheel/RackDroid
+  RACKDROID_VERSION: 0.1.3.9
+  # Must be the Rack version that RackDroid release is built on.
+  RACK_VERSION: 2.6.4
+  # Same NDK (27.2.12479018) and minSdk as RackDroid.
+  NDK_VERSION: r27c
+  ANDROID_API: 29
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-android:
+    name: Build aarch64-linux-android
+    runs-on: ubuntu-22.04
+    outputs:
+      slug: ${{ steps.meta.outputs.slug }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+          submodules: recursive
+
+      - name: Read plugin slug and version
+        id: meta
+        run: |
+          echo "slug=$(jq -r .slug plugin.json)" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r .version plugin.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Unpack android-port.zip
+        # Only on a branch checkout: a push from a tag ref would fail.
+        if: github.ref_type == 'branch'
+        run: |
+          [ -f android-port.zip ] || exit 0
+          unzip -o -q android-port.zip
+          git rm -q --cached android-port.zip
+          rm android-port.zip
+          git add -A
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Add Android (RackDroid) port files"
+          git push
+
+      - name: Download Android NDK
+        run: |
+          curl --fail --location --retry 3 \
+            "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" \
+            --output "$RUNNER_TEMP/ndk.zip"
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+
+      - name: Download Rack SDK and the RackDroid engine
+        # VCV has no Android SDK. The headers are the same on every platform,
+        # so take the Linux one and drop its GCC and desktop-only flags. The C++
+        # runtime must be the shared one the app and its engine already use,
+        # and the engine .so stands in for the SDK's x86 libRack.so so that
+        # -lRack links against what ships in the app.
+        run: |
+          curl --fail --location --retry 3 \
+            "https://vcvrack.com/downloads/Rack-SDK-${RACK_VERSION}-lin-x64.zip" \
+            --output "$RUNNER_TEMP/sdk.zip"
+          unzip -q "$RUNNER_TEMP/sdk.zip" -d "$RUNNER_TEMP"
+          sed -i \
+            -e '/-fno-gnu-unique/d' \
+            -e '/-static-libstdc++/d' \
+            -e '/-rpath=\/tmp\/Rack2/d' \
+            "$RUNNER_TEMP/Rack-SDK/plugin.mk"
+          curl --fail --location --retry 3 \
+            "https://github.com/${RACKDROID_REPO}/releases/download/v${RACKDROID_VERSION}/rackdroid-${RACKDROID_VERSION}-sideload-arm64-v8a.apk" \
+            --output "$RUNNER_TEMP/rackdroid.apk"
+          unzip -p "$RUNNER_TEMP/rackdroid.apk" lib/arm64-v8a/librack_engine.so \
+            > "$RUNNER_TEMP/Rack-SDK/libRack.so"
+
+      - name: Build package
+        # The -soname is how RackDroid finds the library once it is loaded, and
+        # 16 KB pages are required by newer Android devices.
+        run: |
+          export RACK_DIR="$RUNNER_TEMP/Rack-SDK"
+          TOOLCHAIN="$RUNNER_TEMP/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SLUG="$(jq -r .slug plugin.json)"
+          VERSION="$(jq -r .version plugin.json)"
+          LIBRARY="libplugin_${SLUG,,}.so"
+
+          make clean
+          make cleandep
+          make dep
+          make -j"$(nproc)" dist \
+            CC="$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang" \
+            CXX="$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang++" \
+            STRIP="$TOOLCHAIN/llvm-strip" \
+            TARGET="$LIBRARY" \
+            EXTRA_FLAGS="-ffp-contract=off" \
+            EXTRA_LDFLAGS="-Wl,-soname,$LIBRARY -Wl,-z,max-page-size=16384 -Wl,--no-undefined"
+
+          # Fail here rather than on the device if the library is not one
+          # RackDroid can load.
+          "$TOOLCHAIN/llvm-readelf" -hdW "dist/$SLUG/$LIBRARY" | tee elf.txt
+          for expected in "AArch64" "soname: \[$LIBRARY\]" "\[librack_engine.so\]" "\[libc++_shared.so\]"; do
+            grep -q -- "$expected" elf.txt || { echo "::error::$LIBRARY: missing $expected"; exit 1; }
+          done
+
+          # RackDroid's module browser shows thumbs/<module slug>.webp and draws
+          # nothing itself, so a module without one has an empty tile.
+          mkdir "dist/$SLUG/thumbs"
+          for module in $(jq -r '.modules[].slug' plugin.json); do
+            cp "android/thumbs/$module.webp" "dist/$SLUG/thumbs/" \
+              || echo "::warning::$module has no thumbnail in android/thumbs"
+          done
+
+          # A .rdmod is a plain zip with plugin.json at its top level.
+          (cd "dist/$SLUG" && zip -qr "../$SLUG-$VERSION-android-arm64.rdmod" .)
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.slug }}-android-arm64
+          path: dist/*.rdmod
+          if-no-files-found: error
+
+  publish:
+    name: Attach package to release
+    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+    needs:
+      - build-android
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ needs.build-android.outputs.slug }}-*
+          path: packages
+          merge-multiple: true
+
+      - name: Attach package to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --target "${{ github.sha }}" --title "$RELEASE_TAG" \
+              --notes "Unofficial Android (RackDroid) port. Check the plugin's licence before sharing."
+          gh release upload "$RELEASE_TAG" packages/*.rdmod --clobber --repo "$GITHUB_REPOSITORY"
